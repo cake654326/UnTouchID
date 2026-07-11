@@ -72,7 +72,7 @@ If the phone is unreachable, sudo falls through to the normal password prompt �
 ### Modes
 
 - `touchbridged serve` — production mode with paired iPhone/Android via BLE
-- `touchbridged serve --web` — any phone via browser URL (no app install needed)
+- `touchbridged serve --web` — authenticated browser dashboard; credentials are in `~/Library/Application Support/TouchBridge/web-config.json`
 - `touchbridged serve --interactive` — approve/deny in terminal
 - `touchbridged serve --simulator` — ⚠️ TESTING ONLY — auto-approves all sudo. Never enable without explicit user consent.
 

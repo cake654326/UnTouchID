@@ -297,25 +297,37 @@ launchctl bootout gui/$(id -u)/dev.touchbridge.daemon 2>/dev/null
 touchbridged serve --web
 ```
 
-When you run `sudo echo test` in another terminal, the daemon prints:
+On first start, TouchBridge creates the login file with a random password and
+owner-only permissions:
 
-```
-╔══════════════════════════════════════════════════╗
-║  TouchBridge — Web Authentication               ║
-╠══════════════════════════════════════════════════╣
-║                                                  ║
-║  Open this URL on any phone:                     ║
-║                                                  ║
-║  http://192.168.1.42:7070/auth/a3f9b2c1...      ║
-║                                                  ║
-║  Request: sudo                                   ║
-║  User:    you                                    ║
-║                                                  ║
-║  Expires in 60 seconds                           ║
-╚══════════════════════════════════════════════════╝
+```text
+~/Library/Application Support/TouchBridge/web-config.json
 ```
 
-Open the URL on any phone → tap **Approve** → `sudo` succeeds.
+The file contains:
+
+```json
+{
+  "password": "generated-random-password",
+  "sessionTimeoutSeconds": 3600,
+  "username": "your-macOS-username"
+}
+```
+
+Open the dashboard URL printed by the daemon, then sign in with these
+credentials. Keep the dashboard open; it polls for pending requests.
+
+In another terminal, force a fresh PAM request:
+
+```bash
+sudo -k
+sudo echo test
+```
+
+The daemon creates a unique, expiring token for this request. The token is sent
+only to the authenticated dashboard, where **Approve** and **Deny** buttons
+appear. Approve completes `sudo`; deny or timeout falls through to the normal
+password prompt. Restart Web Companion after editing `web-config.json`.
 
 Both Mac and phone must be on the **same Wi-Fi network**.
 
@@ -517,8 +529,10 @@ sudo chmod 444 /usr/local/lib/pam/pam_touchbridge.so
 ### Web companion URL not reachable from phone
 
 1. Mac and phone must be on the **same Wi-Fi network**
-2. Test locally first: `curl http://localhost:7070/`
-3. If blocked by a firewall, try a different port:
+2. Test locally first: open `http://localhost:7070/` and confirm the login page appears
+3. Check the login credentials in `~/Library/Application Support/TouchBridge/web-config.json`
+4. Confirm the file is owner-only: `chmod 600 ~/Library/Application\ Support/TouchBridge/web-config.json`
+5. If blocked by a firewall, try a different port:
    ```bash
    touchbridged serve --web --web-port 8080
    ```

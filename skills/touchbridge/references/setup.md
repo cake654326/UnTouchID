@@ -43,6 +43,7 @@ open /tmp/TouchBridge.pkg
 ```bash
 # Option A: Any phone via browser (no app install)
 touchbridged serve --web
+# Sign in with ~/Library/Application Support/TouchBridge/web-config.json
 
 # Option B: Paired iPhone/Android via BLE
 touchbridged serve

@@ -105,7 +105,7 @@ sudo echo 'It works!'
 | **Android phone** | BLE → Fingerprint / Face | Keystore (StrongBox/TEE) | Android app |
 | **Apple Watch** | iPhone relay → Tap to approve | iPhone Secure Enclave | watchOS app |
 | **Wear OS watch** | Phone relay → Tap to approve | Phone Keystore | Wear OS app |
-| **Any phone/laptop** | Open URL → Tap Approve | One-time token | **No — just a browser** |
+| **Any phone/laptop** | Sign in → Tap Approve | Login + one-time token | **No — just a browser** |
 | **No device** | Simulator → Auto-approve | Software keys | **No** |
 
 > **Security note:** BLE modes (iPhone, Android, Watch) use **encrypted Bluetooth** with ECDH session keys and AES-256-GCM — no Wi-Fi or network involved. The web companion uses HTTP on your local network and is meant for **testing and convenience only** — not recommended for public/untrusted networks.
@@ -144,11 +144,21 @@ Challenges relay from Android phone → Watch → tap Approve
 </p>
 
 ```bash
+launchctl bootout gui/$(id -u)/dev.touchbridge.daemon 2>/dev/null
 touchbridged serve --web
+open http://localhost:7070/
+sudo -k
 sudo echo test
-# → Terminal shows a URL → open on any phone → tap Approve
+# → Sign in to the dashboard → pending request appears → tap Approve
 ```
-⚠️ Uses HTTP on local network. For testing and trusted networks only — not recommended for public Wi-Fi.
+
+On first start, login credentials are generated in
+`~/Library/Application Support/TouchBridge/web-config.json` with `0600`
+permissions. Each PAM request gets a unique, expiring token that is visible only
+inside the authenticated dashboard.
+
+⚠️ Uses HTTP on the local network. The login protects dashboard access but does
+not encrypt network traffic. Use only on trusted networks — never public Wi-Fi.
 
 ---
 

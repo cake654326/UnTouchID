@@ -81,11 +81,25 @@ struct Serve: ParsableCommand {
         print("touchbridged v1.0.0 (WEB COMPANION MODE)")
         print("")
         print("  No iPhone app required.")
-        print("  Auth requests will show a URL — open it on any phone to approve.")
+        print("  Sign in from any phone; auth requests appear in the protected dashboard.")
         print("")
 
         let policyEngine = PolicyEngine()
-        let webCompanion = WebCompanion(port: webPort)
+        let loadedConfig: WebCompanionConfig.LoadResult
+        do {
+            loadedConfig = try WebCompanionConfig.loadOrCreate()
+        } catch {
+            print("Error: Failed to load Web Companion config: \(error.localizedDescription)")
+            Darwin.exit(1)
+        }
+
+        if loadedConfig.created {
+            print("  Created Web login config: \(loadedConfig.path)")
+            print("  Review the generated username and password before sharing the dashboard URL.")
+            print("")
+        }
+
+        let webCompanion = WebCompanion(port: webPort, config: loadedConfig.config)
         let webHandler = WebCompanionAuthHandler(webCompanion: webCompanion)
 
         do {
@@ -99,10 +113,13 @@ struct Serve: ParsableCommand {
         do {
             try socketServer.start()
             print("  Socket: \(socketServer.path)")
-            print("  Web:    http://localhost:\(webPort)")
+            print("  Web:    \(webCompanion.dashboardURL)")
+            print("  Login:  \(loadedConfig.config.username)")
+            print("  Config: \(loadedConfig.path)")
             print("")
             print("  Ready. Waiting for auth requests...")
-            print("  When sudo runs, a URL will appear — open it on any phone to approve.")
+            print("  Sign in to the dashboard. Pending sudo requests will appear automatically.")
+            print("  Security: trusted local networks only; this server uses HTTP, not HTTPS.")
             print("")
         } catch {
             print("Error: Failed to start socket server: \(error)")

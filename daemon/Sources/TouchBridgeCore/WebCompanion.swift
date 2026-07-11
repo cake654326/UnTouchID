@@ -1,42 +1,24 @@
 import Foundation
 import Network
 import OSLog
-import CryptoKit
 
-/// Web Companion — authenticate from ANY phone via browser.
+/// Web Companion — approve PAM authentication requests from a logged-in browser.
 ///
-/// Starts a local HTTP server on the Mac. Any device on the same network
-/// can open the URL, see the auth request, and approve/deny.
-///
-/// Flow:
-/// 1. Daemon starts HTTP server on configurable port (default 7070)
-/// 2. On auth request, generates a one-time token (32 bytes, 60s expiry)
-/// 3. Displays QR code URL in terminal: `http://<mac-ip>:7070/auth/<token>`
-/// 4. User opens URL on ANY phone (iPhone, Android, laptop)
-/// 5. Page shows: "sudo for user arun on Mac Mini — Approve / Deny"
-/// 6. User taps Approve → server confirms to daemon → PAM succeeds
-///
-/// Security:
-/// - One-time tokens expire in 60 seconds
-/// - Tokens are 32 bytes from SecRandomCopyBytes
-/// - Each token can only be used once
-/// - Server only listens on local network (not exposed to internet)
-/// - Optional: require same Wi-Fi network via Bonjour
+/// The dashboard is intentionally protected by a cookie-based login. Pending
+/// request tokens are only returned to an authenticated dashboard session.
 public final class WebCompanion: @unchecked Sendable {
     private let logger = Logger(subsystem: "dev.touchbridge", category: "WebCompanion")
 
     private let port: UInt16
+    private let config: WebCompanionConfig
     private var listener: NWListener?
     private let queue = DispatchQueue(label: "dev.touchbridge.webcompanion")
-
-    /// Pending auth requests keyed by one-time token.
-    private var pendingRequests: [String: PendingWebAuth] = [:]
     private let lock = NSLock()
 
-    /// Callback when a web auth is approved.
-    public var onAuthApproved: ((String) -> Void)?
+    private var pendingRequests: [String: PendingWebAuth] = [:]
+    private var sessions: [String: WebSession] = [:]
 
-    /// Callback when a web auth is denied.
+    public var onAuthApproved: ((String) -> Void)?
     public var onAuthDenied: ((String) -> Void)?
 
     struct PendingWebAuth {
@@ -44,13 +26,44 @@ public final class WebCompanion: @unchecked Sendable {
         let user: String
         let service: String
         let createdAt: Date
-        let continuation: CheckedContinuation<Bool, Never>?
+        let expiresAt: Date
+        let continuation: CheckedContinuation<Bool, Never>
+    }
+
+    private struct WebSession {
+        let csrfToken: String
+        let expiresAt: Date
+    }
+
+    struct PendingRequestItem: Codable {
+        let token: String
+        let user: String
+        let service: String
+        let expiresAt: TimeInterval
+    }
+
+    struct PendingRequestResponse: Codable {
+        let requests: [PendingRequestItem]
+        let csrfToken: String
+    }
+
+    private struct HTTPRequest {
+        let method: String
+        let path: String
+        let headers: [String: String]
+        let body: String
     }
 
     public private(set) var isRunning: Bool = false
 
-    public init(port: UInt16 = 7070) {
+    public init(port: UInt16 = 7070, config: WebCompanionConfig) {
         self.port = port
+        self.config = config
+    }
+
+    public var dashboardURL: String {
+        let host = getLocalIPAddress() ?? "localhost"
+        return "http://\(host):\(port)/"
     }
 
     // MARK: - Server Lifecycle
@@ -63,7 +76,7 @@ public final class WebCompanion: @unchecked Sendable {
         listener?.newConnectionHandler = { [weak self] connection in
             self?.handleConnection(connection)
         }
-        let serverPort = self.port
+        let serverPort = port
         listener?.stateUpdateHandler = { [weak self] state in
             switch state {
             case .ready:
@@ -77,7 +90,6 @@ public final class WebCompanion: @unchecked Sendable {
             }
         }
         listener?.start(queue: queue)
-
         logger.info("Web companion starting on port \(serverPort)")
     }
 
@@ -85,53 +97,69 @@ public final class WebCompanion: @unchecked Sendable {
         listener?.cancel()
         listener = nil
         isRunning = false
+
+        lock.lock()
+        let requests = Array(pendingRequests.values)
+        pendingRequests.removeAll()
+        sessions.removeAll()
+        lock.unlock()
+
+        for request in requests {
+            request.continuation.resume(returning: false)
+        }
         logger.info("Web companion stopped")
     }
 
     // MARK: - Auth Request Management
 
-    /// Create a pending auth request and return the one-time URL.
-    public func createAuthRequest(user: String, service: String) async -> (url: String, approved: Bool) {
-        let token = generateToken()
-        let localIP = getLocalIPAddress() ?? "localhost"
-        let url = "http://\(localIP):\(port)/auth/\(token)"
+    /// Add a request to the authenticated dashboard and wait for its decision.
+    public func requestAuthentication(
+        user: String,
+        service: String,
+        timeout: TimeInterval
+    ) async -> Bool {
+        let token = randomHex(byteCount: 32)
+        let effectiveTimeout = max(1, timeout)
+        let createdAt = Date()
+        let expiresAt = createdAt.addingTimeInterval(effectiveTimeout)
 
-        let approved = await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+        return await withCheckedContinuation { continuation in
             let request = PendingWebAuth(
                 token: token,
                 user: user,
                 service: service,
-                createdAt: Date(),
+                createdAt: createdAt,
+                expiresAt: expiresAt,
                 continuation: continuation
             )
+
             lock.lock()
             pendingRequests[token] = request
             lock.unlock()
 
-            // Auto-expire after 60 seconds
-            queue.asyncAfter(deadline: .now() + 60) { [weak self] in
+            displayAuthRequest(user: user, service: service, timeout: effectiveTimeout)
+
+            queue.asyncAfter(deadline: .now() + effectiveTimeout) { [weak self] in
                 self?.expireRequest(token: token)
             }
         }
-
-        return (url, approved)
     }
 
-    /// Generate a terminal-friendly QR-code-like display of the URL.
-    public func displayAuthURL(url: String, user: String, service: String) {
+    private func displayAuthRequest(user: String, service: String, timeout: TimeInterval) {
         print("")
         print("  ╔══════════════════════════════════════════════════╗")
         print("  ║  TouchBridge — Web Authentication               ║")
         print("  ╠══════════════════════════════════════════════════╣")
         print("  ║                                                  ║")
-        print("  ║  Open this URL on any phone:                     ║")
+        print("  ║  Sign in to the Web Companion dashboard:        ║")
         print("  ║                                                  ║")
-        print("  ║  \(url.padding(toLength: 48, withPad: " ", startingAt: 0))║")
+        print("  ║  \(dashboardURL.padding(toLength: 48, withPad: " ", startingAt: 0))║")
         print("  ║                                                  ║")
         print("  ║  Request: \(service.padding(toLength: 39, withPad: " ", startingAt: 0))║")
         print("  ║  User:    \(user.padding(toLength: 39, withPad: " ", startingAt: 0))║")
         print("  ║                                                  ║")
-        print("  ║  Expires in 60 seconds                           ║")
+        let expiryText = "Expires in \(Int(timeout)) seconds"
+        print("  ║  \(expiryText.padding(toLength: 48, withPad: " ", startingAt: 0))║")
         print("  ╚══════════════════════════════════════════════════╝")
         print("")
     }
@@ -140,220 +168,247 @@ public final class WebCompanion: @unchecked Sendable {
 
     private func handleConnection(_ connection: NWConnection) {
         connection.start(queue: queue)
+        receiveRequest(connection, accumulated: Data())
+    }
 
-        connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { [weak self] data, _, _, error in
-            guard let self, let data, error == nil else {
+    private func receiveRequest(_ connection: NWConnection, accumulated: Data) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { [weak self] data, _, isComplete, error in
+            guard let self, error == nil else {
                 connection.cancel()
                 return
             }
 
-            let request = String(data: data, encoding: .utf8) ?? ""
-            let response = self.routeRequest(request)
+            var buffer = accumulated
+            if let data { buffer.append(data) }
 
-            let httpResponse = response.data(using: .utf8) ?? Data()
-            connection.send(content: httpResponse, completion: .contentProcessed { _ in
-                connection.cancel()
-            })
+            if self.isCompleteHTTPRequest(buffer) {
+                let raw = String(data: buffer, encoding: .utf8) ?? ""
+                let response = self.routeRequest(raw)
+                connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in
+                    connection.cancel()
+                })
+                return
+            }
+
+            if isComplete || buffer.count >= 65_536 {
+                let response = self.httpResponse(status: 413, body: "Request Too Large")
+                connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in
+                    connection.cancel()
+                })
+                return
+            }
+
+            self.receiveRequest(connection, accumulated: buffer)
         }
     }
 
+    private func isCompleteHTTPRequest(_ data: Data) -> Bool {
+        let delimiter = Data("\r\n\r\n".utf8)
+        guard let headerRange = data.range(of: delimiter) else { return false }
+        let headerData = data[..<headerRange.lowerBound]
+        let headers = String(decoding: headerData, as: UTF8.self)
+        let contentLength = headers
+            .components(separatedBy: "\r\n")
+            .first(where: { $0.lowercased().hasPrefix("content-length:") })
+            .flatMap { Int($0.split(separator: ":", maxSplits: 1)[1].trimmingCharacters(in: .whitespaces)) }
+            ?? 0
+        return data.count >= headerRange.upperBound + contentLength
+    }
+
     private func routeRequest(_ raw: String) -> String {
-        let lines = raw.split(separator: "\r\n")
-        guard let requestLine = lines.first else {
+        guard let request = parseRequest(raw) else {
             return httpResponse(status: 400, body: "Bad Request")
         }
 
-        let parts = requestLine.split(separator: " ")
-        guard parts.count >= 2 else {
-            return httpResponse(status: 400, body: "Bad Request")
+        if request.method == "POST", request.path == "/login" {
+            return handleLogin(request)
         }
 
-        let method = String(parts[0])
-        let path = String(parts[1])
+        let session = authenticatedSession(request)
 
-        // Route: GET /auth/<token> — show auth page
-        if method == "GET", path.hasPrefix("/auth/") {
-            let token = String(path.dropFirst("/auth/".count))
-            return handleAuthPage(token: token)
+        if request.method == "GET", request.path == "/" {
+            guard let session else {
+                return httpResponse(status: 200, html: loginPageHTML(error: nil))
+            }
+            return httpResponse(status: 200, html: dashboardPageHTML(session: session))
         }
 
-        // Route: POST /approve/<token> — approve auth
-        if method == "POST", path.hasPrefix("/approve/") {
-            let token = String(path.dropFirst("/approve/".count))
-            return handleApprove(token: token)
+        if request.method == "POST", request.path == "/logout" {
+            guard let session, validCSRF(request, session: session) else {
+                return httpResponse(status: 403, body: "Forbidden")
+            }
+            removeSession(request)
+            return redirectResponse(to: "/", clearSession: true)
         }
 
-        // Route: POST /deny/<token> — deny auth
-        if method == "POST", path.hasPrefix("/deny/") {
-            let token = String(path.dropFirst("/deny/".count))
-            return handleDeny(token: token)
+        if request.method == "GET", request.path == "/api/pending" {
+            guard let session else {
+                return jsonResponse(status: 401, json: #"{"error":"unauthorized"}"#)
+            }
+            return pendingRequestsResponse(session: session)
         }
 
-        // Route: GET / — status page
-        if method == "GET" && (path == "/" || path == "") {
-            return handleStatusPage()
+        if request.method == "POST", request.path.hasPrefix("/approve/") {
+            guard let session, validCSRF(request, session: session) else {
+                return jsonResponse(status: 403, json: #"{"error":"forbidden"}"#)
+            }
+            let token = String(request.path.dropFirst("/approve/".count))
+            return handleDecision(token: token, approved: true)
+        }
+
+        if request.method == "POST", request.path.hasPrefix("/deny/") {
+            guard let session, validCSRF(request, session: session) else {
+                return jsonResponse(status: 403, json: #"{"error":"forbidden"}"#)
+            }
+            let token = String(request.path.dropFirst("/deny/".count))
+            return handleDecision(token: token, approved: false)
+        }
+
+        // Compatibility with previously printed one-time URLs. Login is still required,
+        // and the authenticated dashboard discovers the pending token through its API.
+        if request.method == "GET", request.path.hasPrefix("/auth/") {
+            return redirectResponse(to: "/")
         }
 
         return httpResponse(status: 404, body: "Not Found")
     }
 
-    private func handleAuthPage(token: String) -> String {
-        lock.lock()
-        let request = pendingRequests[token]
-        lock.unlock()
+    private func parseRequest(_ raw: String) -> HTTPRequest? {
+        let sections = raw.components(separatedBy: "\r\n\r\n")
+        guard let headerSection = sections.first else { return nil }
+        let lines = headerSection.components(separatedBy: "\r\n")
+        guard let requestLine = lines.first else { return nil }
+        let parts = requestLine.split(separator: " ")
+        guard parts.count >= 2 else { return nil }
 
-        guard let request else {
-            return httpResponse(status: 404, html: expiredPageHTML())
+        var headers: [String: String] = [:]
+        for line in lines.dropFirst() {
+            let pair = line.split(separator: ":", maxSplits: 1)
+            guard pair.count == 2 else { continue }
+            headers[String(pair[0]).lowercased()] = pair[1].trimmingCharacters(in: .whitespaces)
         }
 
-        // Check expiry
-        if Date().timeIntervalSince(request.createdAt) > 60 {
-            expireRequest(token: token)
-            return httpResponse(status: 410, html: expiredPageHTML())
-        }
-
-        return httpResponse(status: 200, html: authPageHTML(
-            token: token,
-            user: request.user,
-            service: request.service
-        ))
+        let rawPath = String(parts[1])
+        let path = rawPath.split(separator: "?", maxSplits: 1).first.map(String.init) ?? rawPath
+        let body = sections.dropFirst().joined(separator: "\r\n\r\n")
+        return HTTPRequest(method: String(parts[0]), path: path, headers: headers, body: body)
     }
 
-    private func handleApprove(token: String) -> String {
+    // MARK: - Login and Sessions
+
+    private func handleLogin(_ request: HTTPRequest) -> String {
+        let values = formValues(request.body)
+        let usernameMatches = constantTimeEqual(values["username"] ?? "", config.username)
+        let passwordMatches = constantTimeEqual(values["password"] ?? "", config.password)
+
+        guard usernameMatches && passwordMatches else {
+            logger.warning("Web Companion login failed")
+            return httpResponse(
+                status: 401,
+                html: loginPageHTML(error: "Invalid username or password")
+            )
+        }
+
+        let sessionToken = randomHex(byteCount: 32)
+        let session = WebSession(
+            csrfToken: randomHex(byteCount: 32),
+            expiresAt: Date().addingTimeInterval(config.sessionTimeoutSeconds)
+        )
+        lock.lock()
+        sessions[sessionToken] = session
+        lock.unlock()
+
+        logger.info("Web Companion login succeeded")
+        let maxAge = Int(config.sessionTimeoutSeconds)
+        return redirectResponse(
+            to: "/",
+            cookie: "touchbridge_session=\(sessionToken); HttpOnly; SameSite=Strict; Path=/; Max-Age=\(maxAge)"
+        )
+    }
+
+    private func authenticatedSession(_ request: HTTPRequest) -> WebSession? {
+        guard let token = sessionToken(request) else { return nil }
+
+        lock.lock()
+        defer { lock.unlock() }
+        guard let session = sessions[token] else { return nil }
+        guard session.expiresAt > Date() else {
+            sessions.removeValue(forKey: token)
+            return nil
+        }
+        return session
+    }
+
+    private func sessionToken(_ request: HTTPRequest) -> String? {
+        guard let cookie = request.headers["cookie"] else { return nil }
+        for item in cookie.split(separator: ";") {
+            let pair = item.trimmingCharacters(in: .whitespaces).split(separator: "=", maxSplits: 1)
+            if pair.count == 2, pair[0] == "touchbridge_session" {
+                return String(pair[1])
+            }
+        }
+        return nil
+    }
+
+    private func removeSession(_ request: HTTPRequest) {
+        guard let token = sessionToken(request) else { return }
+        lock.lock()
+        sessions.removeValue(forKey: token)
+        lock.unlock()
+    }
+
+    private func validCSRF(_ request: HTTPRequest, session: WebSession) -> Bool {
+        let supplied = request.headers["x-csrf-token"] ?? formValues(request.body)["_csrf"] ?? ""
+        return constantTimeEqual(supplied, session.csrfToken)
+    }
+
+    // MARK: - Pending Requests
+
+    private func pendingRequestsResponse(session: WebSession) -> String {
+        let now = Date()
+        lock.lock()
+        let items = pendingRequests.values
+            .filter { $0.expiresAt > now }
+            .sorted { $0.createdAt < $1.createdAt }
+            .map {
+                PendingRequestItem(
+                    token: $0.token,
+                    user: $0.user,
+                    service: $0.service,
+                    expiresAt: $0.expiresAt.timeIntervalSince1970
+                )
+            }
+        lock.unlock()
+
+        let response = PendingRequestResponse(requests: items, csrfToken: session.csrfToken)
+        let data = (try? JSONEncoder().encode(response)) ?? Data(#"{"requests":[]}"#.utf8)
+        return jsonResponse(status: 200, json: String(decoding: data, as: UTF8.self))
+    }
+
+    private func handleDecision(token: String, approved: Bool) -> String {
         lock.lock()
         let request = pendingRequests.removeValue(forKey: token)
         lock.unlock()
 
         guard let request else {
-            return httpResponse(status: 404, html: expiredPageHTML())
+            return jsonResponse(status: 410, json: #"{"error":"expired"}"#)
+        }
+        guard request.expiresAt > Date() else {
+            request.continuation.resume(returning: false)
+            logger.info("Web auth expired: \(request.service) for \(request.user)")
+            return jsonResponse(status: 410, json: #"{"error":"expired"}"#)
         }
 
-        request.continuation?.resume(returning: true)
-        onAuthApproved?(token)
-        logger.info("Web auth APPROVED: \(request.service) for \(request.user)")
-
-        return httpResponse(status: 200, html: resultPageHTML(approved: true))
-    }
-
-    private func handleDeny(token: String) -> String {
-        lock.lock()
-        let request = pendingRequests.removeValue(forKey: token)
-        lock.unlock()
-
-        guard let request else {
-            return httpResponse(status: 404, html: expiredPageHTML())
+        request.continuation.resume(returning: approved)
+        if approved {
+            onAuthApproved?(token)
+            logger.info("Web auth APPROVED: \(request.service) for \(request.user)")
+        } else {
+            onAuthDenied?(token)
+            logger.info("Web auth DENIED: \(request.service) for \(request.user)")
         }
 
-        request.continuation?.resume(returning: false)
-        onAuthDenied?(token)
-        logger.info("Web auth DENIED: \(request.service) for \(request.user)")
-
-        return httpResponse(status: 200, html: resultPageHTML(approved: false))
-    }
-
-    private func handleStatusPage() -> String {
-        return httpResponse(status: 200, html: """
-        <!DOCTYPE html>
-        <html><head><meta name="viewport" content="width=device-width,initial-scale=1">
-        <title>TouchBridge</title>
-        <style>body{font-family:-apple-system,system-ui;text-align:center;padding:40px;background:#0a0a1a;color:#fff}
-        .logo{font-size:64px;margin:20px}.title{font-size:24px;font-weight:bold;margin:10px}
-        .sub{color:#888;margin:10px}</style></head>
-        <body><div class="logo">🔐</div>
-        <div class="title">TouchBridge</div>
-        <div class="sub">Web Companion is running</div>
-        <div class="sub">Waiting for authentication requests...</div>
-        </body></html>
-        """)
-    }
-
-    // MARK: - HTML Templates
-
-    private func authPageHTML(token: String, user: String, service: String) -> String {
-        return """
-        <!DOCTYPE html>
-        <html><head><meta name="viewport" content="width=device-width,initial-scale=1">
-        <title>TouchBridge — Authenticate</title>
-        <style>
-        *{box-sizing:border-box;margin:0;padding:0}
-        body{font-family:-apple-system,system-ui,sans-serif;background:#0a0a1a;color:#fff;
-        min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px}
-        .card{background:#1a1a2e;border-radius:20px;padding:32px;max-width:380px;width:100%;text-align:center}
-        .icon{font-size:64px;margin-bottom:16px}
-        h1{font-size:20px;margin-bottom:8px}
-        .detail{background:#0a0a1a;border-radius:12px;padding:16px;margin:20px 0;text-align:left}
-        .row{display:flex;justify-content:space-between;padding:6px 0;border-bottom:1px solid #2a2a3e}
-        .row:last-child{border:none}
-        .label{color:#888}
-        .value{font-weight:600}
-        .btn{width:100%;padding:16px;border:none;border-radius:12px;font-size:16px;font-weight:600;
-        cursor:pointer;margin:6px 0;transition:transform 0.1s}
-        .btn:active{transform:scale(0.97)}
-        .approve{background:#30d158;color:#fff}
-        .deny{background:#2a2a3e;color:#ff453a}
-        .expire{color:#888;font-size:12px;margin-top:12px}
-        </style></head>
-        <body>
-        <div class="card">
-        <div class="icon">🔐</div>
-        <h1>Authentication Request</h1>
-        <div class="detail">
-        <div class="row"><span class="label">Action</span><span class="value">\(escapeHTML(service))</span></div>
-        <div class="row"><span class="label">User</span><span class="value">\(escapeHTML(user))</span></div>
-        <div class="row"><span class="label">Device</span><span class="value">\(Host.current().localizedName ?? "Mac")</span></div>
-        </div>
-        <form method="POST" action="/approve/\(token)">
-        <button class="btn approve" type="submit">Approve</button>
-        </form>
-        <form method="POST" action="/deny/\(token)">
-        <button class="btn deny" type="submit">Deny</button>
-        </form>
-        <div class="expire">Expires in 60 seconds</div>
-        </div>
-        <script>setTimeout(()=>{location.reload()},60000)</script>
-        </body></html>
-        """
-    }
-
-    private func resultPageHTML(approved: Bool) -> String {
-        let icon = approved ? "✅" : "❌"
-        let msg = approved ? "Approved" : "Denied"
-        let color = approved ? "#30d158" : "#ff453a"
-        return """
-        <!DOCTYPE html>
-        <html><head><meta name="viewport" content="width=device-width,initial-scale=1">
-        <title>TouchBridge — \(msg)</title>
-        <style>body{font-family:-apple-system,system-ui;text-align:center;padding:60px;
-        background:#0a0a1a;color:#fff}.icon{font-size:80px;margin:20px}
-        .msg{font-size:24px;font-weight:bold;color:\(color);margin:20px}
-        .sub{color:#888}</style></head>
-        <body><div class="icon">\(icon)</div>
-        <div class="msg">\(msg)</div>
-        <div class="sub">You can close this tab.</div>
-        </body></html>
-        """
-    }
-
-    private func expiredPageHTML() -> String {
-        return """
-        <!DOCTYPE html>
-        <html><head><meta name="viewport" content="width=device-width,initial-scale=1">
-        <title>TouchBridge — Expired</title>
-        <style>body{font-family:-apple-system,system-ui;text-align:center;padding:60px;
-        background:#0a0a1a;color:#fff}.icon{font-size:80px;margin:20px}
-        .msg{font-size:20px;color:#888;margin:20px}</style></head>
-        <body><div class="icon">⏰</div>
-        <div class="msg">This authentication request has expired.<br>Please try again.</div>
-        </body></html>
-        """
-    }
-
-    // MARK: - Helpers
-
-    private func generateToken() -> String {
-        var bytes = [UInt8](repeating: 0, count: 32)
-        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
-        return bytes.map { String(format: "%02x", $0) }.joined()
+        return jsonResponse(status: 200, json: "{\"approved\":\(approved)}")
     }
 
     private func expireRequest(token: String) {
@@ -362,10 +417,90 @@ public final class WebCompanion: @unchecked Sendable {
         lock.unlock()
 
         if let request {
-            request.continuation?.resume(returning: false)
+            request.continuation.resume(returning: false)
             logger.info("Web auth expired: \(request.service) for \(request.user)")
         }
     }
+
+    // MARK: - Pages
+
+    private func loginPageHTML(error: String?) -> String {
+        let errorHTML = error.map { "<div class=\"error\">\(escapeHTML($0))</div>" } ?? ""
+        return """
+        <!DOCTYPE html>
+        <html><head><meta name="viewport" content="width=device-width,initial-scale=1">
+        <title>TouchBridge — Sign In</title>
+        <style>
+        *{box-sizing:border-box}body{font-family:-apple-system,system-ui,sans-serif;background:#0a0a1a;color:#fff;
+        min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px;margin:0}
+        .card{background:#1a1a2e;border-radius:20px;padding:32px;max-width:380px;width:100%}
+        .icon{text-align:center;font-size:58px}.title{text-align:center;font-size:24px;font-weight:700;margin:8px 0}
+        .sub{text-align:center;color:#9a9aaa;margin-bottom:24px}label{display:block;color:#b8b8c8;margin:12px 0 6px}
+        input{width:100%;padding:14px;border:1px solid #34344a;border-radius:10px;background:#0a0a1a;color:#fff;font-size:16px}
+        button{width:100%;padding:15px;border:0;border-radius:11px;background:#30d158;color:#07130a;font-weight:700;
+        font-size:16px;margin-top:20px;cursor:pointer}.error{background:#3a1720;color:#ff9ca8;padding:12px;border-radius:10px;margin:14px 0}
+        .warning{color:#77778a;font-size:12px;text-align:center;margin-top:18px;line-height:1.5}
+        </style></head><body><main class="card">
+        <div class="icon">🔐</div><div class="title">TouchBridge</div>
+        <div class="sub">Sign in to approve authentication requests</div>
+        \(errorHTML)
+        <form method="POST" action="/login">
+        <label for="username">Username</label><input id="username" name="username" autocomplete="username" required>
+        <label for="password">Password</label><input id="password" name="password" type="password" autocomplete="current-password" required>
+        <button type="submit">Sign In</button>
+        </form><div class="warning">Trusted local networks only. This server uses HTTP, not HTTPS.</div>
+        </main></body></html>
+        """
+    }
+
+    private func dashboardPageHTML(session: WebSession) -> String {
+        return """
+        <!DOCTYPE html>
+        <html><head><meta name="viewport" content="width=device-width,initial-scale=1">
+        <title>TouchBridge — Authentication</title>
+        <style>
+        *{box-sizing:border-box}body{font-family:-apple-system,system-ui,sans-serif;background:#0a0a1a;color:#fff;
+        min-height:100vh;margin:0;padding:20px}.shell{max-width:680px;margin:0 auto}.header{display:flex;justify-content:space-between;
+        align-items:center;margin:12px 0 28px}.brand{font-size:23px;font-weight:750}.status{color:#30d158;font-size:13px}
+        .empty{background:#151527;border:1px solid #292940;border-radius:16px;padding:46px 20px;text-align:center;color:#9090a4}
+        .request{background:#1a1a2e;border:1px solid #30304a;border-radius:18px;padding:24px;margin-bottom:16px}
+        .request h2{font-size:19px;margin:0 0 16px}.detail{background:#0d0d1d;border-radius:12px;padding:14px;margin-bottom:16px}
+        .row{display:flex;justify-content:space-between;padding:7px 0}.label{color:#8d8da0}.value{font-weight:650}
+        .actions{display:grid;grid-template-columns:1fr 1fr;gap:10px}.actions button,.logout{padding:14px;border:0;border-radius:11px;
+        font-size:15px;font-weight:700;cursor:pointer}.approve{background:#30d158;color:#07130a}.deny{background:#303044;color:#ff6b75}
+        .logout{background:transparent;color:#9999aa;padding:8px 4px}.expires{color:#858599;font-size:12px;margin-top:13px}
+        </style></head><body><main class="shell">
+        <header class="header"><div><div class="brand">🔐 TouchBridge</div><div class="status">● Web Companion connected</div></div>
+        <form method="POST" action="/logout"><input type="hidden" name="_csrf" value="\(session.csrfToken)">
+        <button class="logout" type="submit">Sign Out</button></form></header>
+        <section id="requests"><div class="empty">Waiting for authentication requests…</div></section>
+        </main><script>
+        const csrfToken="\(session.csrfToken)";
+        const container=document.getElementById("requests");
+        function addTextRow(parent,label,value){const row=document.createElement("div");row.className="row";
+          const l=document.createElement("span");l.className="label";l.textContent=label;
+          const v=document.createElement("span");v.className="value";v.textContent=value;row.append(l,v);parent.append(row)}
+        function render(items){container.replaceChildren();if(items.length===0){const e=document.createElement("div");e.className="empty";
+          e.textContent="Waiting for authentication requests…";container.append(e);return}
+          for(const item of items){const card=document.createElement("article");card.className="request";
+            const title=document.createElement("h2");title.textContent="Authentication Request";card.append(title);
+            const detail=document.createElement("div");detail.className="detail";addTextRow(detail,"Action",item.service);
+            addTextRow(detail,"User",item.user);card.append(detail);const actions=document.createElement("div");actions.className="actions";
+            const approve=document.createElement("button");approve.className="approve";approve.textContent="Approve";
+            approve.onclick=()=>decide(item.token,"approve");const deny=document.createElement("button");deny.className="deny";
+            deny.textContent="Deny";deny.onclick=()=>decide(item.token,"deny");actions.append(approve,deny);card.append(actions);
+            const expires=document.createElement("div");expires.className="expires";
+            expires.textContent=`Expires in ${Math.max(0,Math.ceil(item.expiresAt-Date.now()/1000))} seconds`;card.append(expires);container.append(card)}}
+        async function refresh(){try{const response=await fetch("/api/pending",{cache:"no-store"});
+          if(response.status===401){location.reload();return}if(response.ok){render((await response.json()).requests)}}catch{}}
+        async function decide(token,action){const response=await fetch(`/${action}/${encodeURIComponent(token)}`,
+          {method:"POST",headers:{"X-CSRF-Token":csrfToken}});if(response.status===401){location.reload();return}await refresh()}
+        refresh();setInterval(refresh,1000);
+        </script></body></html>
+        """
+    }
+
+    // MARK: - Helpers
 
     private func getLocalIPAddress() -> String? {
         var address: String?
@@ -375,13 +510,20 @@ public final class WebCompanion: @unchecked Sendable {
 
         for ptr in sequence(first: firstAddr, next: { $0.pointee.ifa_next }) {
             let interface = ptr.pointee
-            let addrFamily = interface.ifa_addr.pointee.sa_family
-            if addrFamily == UInt8(AF_INET) {
+            guard let socketAddress = interface.ifa_addr else { continue }
+            if socketAddress.pointee.sa_family == UInt8(AF_INET) {
                 let name = String(cString: interface.ifa_name)
                 if name == "en0" || name == "en1" {
                     var hostname = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-                    getnameinfo(interface.ifa_addr, socklen_t(interface.ifa_addr.pointee.sa_len),
-                               &hostname, socklen_t(hostname.count), nil, 0, NI_NUMERICHOST)
+                    getnameinfo(
+                        socketAddress,
+                        socklen_t(socketAddress.pointee.sa_len),
+                        &hostname,
+                        socklen_t(hostname.count),
+                        nil,
+                        0,
+                        NI_NUMERICHOST
+                    )
                     address = String(cString: hostname)
                     break
                 }
@@ -390,54 +532,114 @@ public final class WebCompanion: @unchecked Sendable {
         return address
     }
 
-    private func httpResponse(status: Int, body: String) -> String {
-        return httpResponse(status: status, html: "<html><body>\(body)</body></html>")
+    private func formValues(_ body: String) -> [String: String] {
+        var values: [String: String] = [:]
+        for field in body.split(separator: "&") {
+            let pair = field.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            guard let rawKey = pair.first else { continue }
+            let rawValue = pair.count == 2 ? String(pair[1]) : ""
+            let key = String(rawKey).replacingOccurrences(of: "+", with: " ").removingPercentEncoding ?? String(rawKey)
+            let value = rawValue.replacingOccurrences(of: "+", with: " ").removingPercentEncoding ?? rawValue
+            values[key] = value
+        }
+        return values
     }
 
-    private func httpResponse(status: Int, html: String) -> String {
+    private func constantTimeEqual(_ lhs: String, _ rhs: String) -> Bool {
+        let left = Array(lhs.utf8)
+        let right = Array(rhs.utf8)
+        var difference = left.count ^ right.count
+        let count = max(left.count, right.count)
+        for index in 0..<count {
+            let leftByte = index < left.count ? left[index] : 0
+            let rightByte = index < right.count ? right[index] : 0
+            difference |= Int(leftByte ^ rightByte)
+        }
+        return difference == 0
+    }
+
+    private func randomHex(byteCount: Int) -> String {
+        var bytes = [UInt8](repeating: 0, count: byteCount)
+        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        return bytes.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func escapeHTML(_ value: String) -> String {
+        value.replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+            .replacingOccurrences(of: "\"", with: "&quot;")
+            .replacingOccurrences(of: "'", with: "&#39;")
+    }
+
+    private func redirectResponse(to location: String, cookie: String? = nil, clearSession: Bool = false) -> String {
+        var headers = ["Location": location]
+        if let cookie {
+            headers["Set-Cookie"] = cookie
+        } else if clearSession {
+            headers["Set-Cookie"] = "touchbridge_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
+        }
+        return httpResponse(status: 303, html: "", headers: headers)
+    }
+
+    private func jsonResponse(status: Int, json: String) -> String {
+        httpResponse(status: status, contentType: "application/json; charset=utf-8", body: json)
+    }
+
+    private func httpResponse(status: Int, body: String) -> String {
+        httpResponse(status: status, html: "<html><body>\(escapeHTML(body))</body></html>")
+    }
+
+    private func httpResponse(status: Int, html: String, headers: [String: String] = [:]) -> String {
+        httpResponse(status: status, contentType: "text/html; charset=utf-8", body: html, headers: headers)
+    }
+
+    private func httpResponse(
+        status: Int,
+        contentType: String,
+        body: String,
+        headers: [String: String] = [:]
+    ) -> String {
         let statusText: String
         switch status {
         case 200: statusText = "OK"
+        case 303: statusText = "See Other"
         case 400: statusText = "Bad Request"
+        case 401: statusText = "Unauthorized"
+        case 403: statusText = "Forbidden"
         case 404: statusText = "Not Found"
         case 410: statusText = "Gone"
+        case 413: statusText = "Payload Too Large"
         default: statusText = "Error"
         }
 
-        let body = html.data(using: .utf8) ?? Data()
-        return "HTTP/1.1 \(status) \(statusText)\r\n"
-            + "Content-Type: text/html; charset=utf-8\r\n"
-            + "Content-Length: \(body.count)\r\n"
+        let bodyData = Data(body.utf8)
+        var response = "HTTP/1.1 \(status) \(statusText)\r\n"
+            + "Content-Type: \(contentType)\r\n"
+            + "Content-Length: \(bodyData.count)\r\n"
             + "Connection: close\r\n"
             + "Cache-Control: no-store\r\n"
-            + "\r\n"
-            + html
-    }
-
-    private func escapeHTML(_ str: String) -> String {
-        str.replacingOccurrences(of: "&", with: "&amp;")
-           .replacingOccurrences(of: "<", with: "&lt;")
-           .replacingOccurrences(of: ">", with: "&gt;")
-           .replacingOccurrences(of: "\"", with: "&quot;")
+            + "X-Frame-Options: DENY\r\n"
+            + "Referrer-Policy: no-referrer\r\n"
+            + "Content-Security-Policy: default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-ancestors 'none'\r\n"
+        for (name, value) in headers {
+            response += "\(name): \(value)\r\n"
+        }
+        response += "\r\n\(body)"
+        return response
     }
 }
 
-/// PAM auth handler that uses the Web Companion for authentication.
-/// Shows a URL in the terminal, waits for approval via browser.
+/// PAM auth handler that waits for a decision from the authenticated dashboard.
 public final class WebCompanionAuthHandler: PAMAuthHandler, @unchecked Sendable {
-    private let logger = Logger(subsystem: "dev.touchbridge", category: "WebCompanionAuth")
-
     private let webCompanion: WebCompanion
-    private let challengeManager: ChallengeManager
     private let auditLog: AuditLog
 
     public init(
         webCompanion: WebCompanion,
-        challengeManager: ChallengeManager = ChallengeManager(),
         auditLog: AuditLog = AuditLog()
     ) {
         self.webCompanion = webCompanion
-        self.challengeManager = challengeManager
         self.auditLog = auditLog
     }
 
@@ -448,30 +650,11 @@ public final class WebCompanionAuthHandler: PAMAuthHandler, @unchecked Sendable 
         timeout: TimeInterval
     ) async -> (success: Bool, reason: String?) {
         let startTime = Date()
-
-        // Create auth request and get one-time URL
-        let result: (url: String, approved: Bool) = await withTaskGroup(of: (String, Bool)?.self) { group in
-            group.addTask {
-                let r = await self.webCompanion.createAuthRequest(user: user, service: service)
-                return (r.url, r.approved)
-            }
-
-            // Display the URL immediately
-            group.addTask {
-                // Small delay to let the request be created
-                try? await Task.sleep(nanoseconds: 100_000_000)
-                // The URL will be displayed by the main task
-                return nil
-            }
-
-            let first = await group.next()!
-            group.cancelAll()
-            return first ?? ("", false)
-        }
-
-        // Display was handled inline by createAuthRequest's caller
-        webCompanion.displayAuthURL(url: result.url, user: user, service: service)
-
+        let approved = await webCompanion.requestAuthentication(
+            user: user,
+            service: service,
+            timeout: timeout
+        )
         let latencyMs = Int(Date().timeIntervalSince(startTime) * 1000)
 
         await auditLog.log(AuditEntry(
@@ -480,14 +663,11 @@ public final class WebCompanionAuthHandler: PAMAuthHandler, @unchecked Sendable 
             requestingProcess: service,
             companionDevice: "WebCompanion",
             deviceID: "web",
-            result: result.approved ? "VERIFIED" : "FAILED_BIOMETRIC",
+            result: approved ? "VERIFIED" : "FAILED_BIOMETRIC",
             authType: "web_companion",
             latencyMs: latencyMs
         ))
 
-        if result.approved {
-            return (true, nil)
-        }
-        return (false, "denied_via_web")
+        return approved ? (true, nil) : (false, "denied_via_web")
     }
 }
